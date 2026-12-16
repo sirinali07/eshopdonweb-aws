@@ -1,0 +1,182 @@
+name: eShopOnWeb Build Test and Deploy to AWS
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      debug_oidc:
+        description: 'Print the OIDC token claims (sub, aud, environment) before the AWS login'
+        type: boolean
+        default: false
+
+# Default for all jobs: read-only. The deploy job adds id-token: write for OIDC.
+permissions:
+  contents: read
+
+# Never run two deployments to the same environment at the same time.
+concurrency:
+  group: eb-deploy-Kone-app16-env
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: ap-south-1  # replace with your region
+  EB_APPLICATION_NAME: Kone-app16  # replace with your application name
+  EB_ENVIRONMENT_NAME: Kone-app16-env  # replace with your environment name
+  # The projects target net8.0 (Directory.Packages.props). The EB environment runs
+  # ".NET 11 on AL2023", so the app is published self-contained: the bundle carries
+  # its own .NET 8 runtime and does not need the runtime installed on the platform.
+  DOTNET_VERSION: '8.0.x'
+  RUNTIME_ID: linux-x64
+
+jobs:
+
+  # JOB 1: Build, test and package
+  buildandtest:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Setup .NET ${{ env.DOTNET_VERSION }}
+        uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: ${{ env.DOTNET_VERSION }}
+
+      - name: Show .NET SDKs
+        run: dotnet --list-sdks
+
+      - name: Restore dependencies
+        run: dotnet restore ./eShopOnWeb.sln
+
+      - name: Build solution
+        run: dotnet build ./eShopOnWeb.sln --configuration Release --no-restore
+
+      - name: Run tests
+        run: dotnet test ./eShopOnWeb.sln --configuration Release --no-build --verbosity normal
+
+      - name: Publish Web project (self-contained, ${{ env.RUNTIME_ID }})
+        run: |
+          dotnet publish ./src/Web/Web.csproj \
+            --configuration Release \
+            --runtime ${{ env.RUNTIME_ID }} \
+            --self-contained true \
+            --output ./publish
+
+      - name: Add Elastic Beanstalk files (Procfile and .ebextensions)
+        run: cp -r ./deploy/aws-eb/. ./publish/
+
+      - name: Verify deployment bundle
+        run: |
+          test -f ./publish/Web.dll || { echo "::error::Web.dll is missing from the publish output"; exit 1; }
+          test -x ./publish/Web || { echo "::error::Executable ./Web is missing or not executable"; exit 1; }
+          test -f ./publish/Procfile || { echo "::error::Procfile is missing from the publish output"; exit 1; }
+          test -d ./publish/.ebextensions || { echo "::error::.ebextensions is missing from the publish output"; exit 1; }
+          echo "--- Procfile ---";            cat ./publish/Procfile
+          echo "--- Web.runtimeconfig.json ---"; cat ./publish/Web.runtimeconfig.json
+
+      # Files must sit at the root of the ZIP, not inside a "publish/" folder.
+      - name: Create deployment ZIP
+        run: |
+          cd publish
+          zip -qr ../app.zip .
+          cd ..
+          unzip -l app.zip | grep -E ' (Procfile|Web|Web\.dll|\.ebextensions/.*)$'
+
+      - name: Upload application artifact
+        uses: actions/upload-artifact@v5
+        with:
+          name: dotnet-app
+          path: app.zip
+          retention-days: 7
+
+  # JOB 2: Deploy to AWS Elastic Beanstalk
+  deploy:
+    runs-on: ubuntu-latest
+    needs: buildandtest
+
+    # Must match the "environment:Development" part of the IAM trust policy "sub" condition.
+    environment:
+      name: Development
+      url: http://${{ steps.eb.outputs.environment-url }}
+
+    permissions:
+      id-token: write
+      contents: read
+
+    steps:
+      - name: Download application artifact
+        uses: actions/download-artifact@v6
+        with:
+          name: dotnet-app
+          path: .net-app
+
+      # Run manually with "debug_oidc" ticked to see the exact "sub" for the IAM trust policy.
+      # It prints selected claims only, never the token itself.
+      - name: Debug GitHub OIDC claims
+        if: ${{ inputs.debug_oidc }}
+        run: |
+          TOKEN=$(curl -fsS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=sts.amazonaws.com" | jq -r '.value')
+          echo "$TOKEN" | cut -d '.' -f2 | python3 -c '
+          import sys, base64, json
+          s = sys.stdin.read().strip()
+          claims = json.loads(base64.urlsafe_b64decode(s + "=" * (-len(s) % 4)))
+          keep = ("iss", "aud", "sub", "repository", "repository_id", "repository_owner",
+                  "repository_owner_id", "environment", "ref")
+          print(json.dumps({k: claims.get(k) for k in keep}, indent=2))'
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_TO_ASSUME }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Verify AWS identity
+        run: aws sts get-caller-identity
+
+      - name: Check Elastic Beanstalk environment
+        run: |
+          STACK=$(aws elasticbeanstalk describe-environments \
+            --application-name "$EB_APPLICATION_NAME" \
+            --environment-names "$EB_ENVIRONMENT_NAME" \
+            --no-include-deleted \
+            --query 'Environments[0].SolutionStackName' \
+            --output text)
+
+          if [ -z "$STACK" ] || [ "$STACK" = "None" ]; then
+            echo "::error::Environment '$EB_ENVIRONMENT_NAME' in application '$EB_APPLICATION_NAME' was not found in $AWS_REGION."
+            exit 1
+          fi
+
+          echo "Platform: $STACK"
+          case "$STACK" in
+            *".NET"*) echo "OK: .NET on Linux platform. The self-contained bundle brings its own runtime." ;;
+            *)
+              echo "::error::Environment platform '$STACK' is not a .NET on Linux platform."
+              exit 1
+              ;;
+          esac
+
+      - name: Deploy to AWS Elastic Beanstalk
+        id: eb
+        uses: aws-actions/aws-elasticbeanstalk-deploy@v1
+        with:
+          aws-region: ${{ env.AWS_REGION }}
+          application-name: ${{ env.EB_APPLICATION_NAME }}
+          environment-name: ${{ env.EB_ENVIRONMENT_NAME }}
+          deployment-package-path: .net-app/app.zip
+          # Unique per run and re-run. A label that already exists fails the deploy.
+          version-label: v${{ github.run_number }}.${{ github.run_attempt }}-${{ github.sha }}
+          # Deploy to the existing app/environment only. Do not create new ones on a typo.
+          create-application-if-not-exists: false
+          create-environment-if-not-exists: false
+          wait-for-deployment: true
+          wait-for-environment-recovery: true
+
+      - name: Show environment URL
+        run: |
+          echo "Environment URL: http://${{ steps.eb.outputs.environment-url }}"
+          echo "Health: ${{ steps.eb.outputs.environment-health }}"
